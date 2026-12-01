@@ -1,0 +1,520 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paid, Not Packed · find Shopify orders your warehouse never shipped</title>
+<meta name="description" content="Demo: an n8n workflow that compares Shopify orders with 3PL shipments every morning and lists paid orders that never shipped, partial and duplicate shipments, and shipments after a refund.">
+<style>
+  :root {
+    --kraft: #c9a878; --kraft-dark: #b08d5c; --kraft-ink: #4a3620;
+    --paper: #fffdf8; --ink: #141210; --ink-2: #5a524a; --ink-3: #8a8178;
+    --line: #1a1714; --rule: #d9d2c6;
+    --stamp: #c8281e; --stamp-soft: #fbe4e1;
+    --amber: #a86400; --amber-soft: #fff1d6;
+    --green: #1f6b3a; --green-soft: #e1f1e6;
+    --tape: rgba(222, 196, 150, .78);
+    --mono: "Courier New", ui-monospace, "Cascadia Mono", Consolas, monospace;
+    --sans: "Arial Narrow", "Helvetica Neue", Arial, system-ui, sans-serif;
+    --heavy: "Arial Black", "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } *, *::before, *::after { animation: none !important; transition: none !important; } }
+  body {
+    margin: 0; color: var(--ink); font: 16px/1.5 system-ui, "Segoe UI", Arial, sans-serif;
+    background-color: var(--kraft);
+    background-image:
+      radial-gradient(rgba(74,54,32,.10) 1px, transparent 1.2px),
+      radial-gradient(rgba(255,255,255,.08) 1px, transparent 1.4px),
+      repeating-linear-gradient(90deg, rgba(0,0,0,.018) 0 2px, transparent 2px 7px);
+    background-size: 7px 7px, 11px 11px, auto;
+  }
+  a { color: inherit; }
+  button, input, textarea { font: inherit; color: inherit; }
+  :focus-visible { outline: 3px solid #1d4ed8; outline-offset: 2px; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  h1, h2, h3 { margin: 0; }
+  p { margin: 0; }
+
+  /* tape + nav */
+  .tape { background: var(--tape); border-bottom: 1px solid rgba(74,54,32,.25); box-shadow: 0 2px 0 rgba(0,0,0,.05); }
+  .tape .wrap { display: flex; align-items: center; justify-content: space-between; height: 58px; gap: 16px; }
+  .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font: 900 18px/1 var(--heavy); letter-spacing: -.01em; text-transform: uppercase; }
+  .brand-box { width: 28px; height: 28px; border: 2.5px solid var(--ink); border-radius: 3px; position: relative; background: var(--paper); }
+  .brand-box::before { content: ""; position: absolute; left: 50%; top: -2.5px; bottom: -2.5px; width: 6px; margin-left: -3px; background: var(--kraft-dark); }
+  .brand-box::after { content: ""; position: absolute; right: -6px; top: -6px; width: 12px; height: 12px; border-radius: 50%; background: var(--stamp); border: 2px solid var(--tape); }
+  .nav { display: flex; gap: 20px; font: 700 14px/1 var(--sans); text-transform: uppercase; letter-spacing: .06em; }
+  .nav a { text-decoration: none; color: var(--kraft-ink); }
+  .nav a:hover { color: var(--ink); }
+  @media (max-width: 720px) { .nav .hide-sm { display: none; } }
+
+  /* hero */
+  .hero { padding: 64px 0 56px; }
+  .hero-grid { display: grid; grid-template-columns: 1.05fr .95fr; gap: 56px; align-items: center; }
+  .kicker { font: 700 13px/1 var(--mono); text-transform: uppercase; letter-spacing: .14em; color: var(--kraft-ink); margin-bottom: 18px; }
+  h1 { font: 900 clamp(48px, 8vw, 104px)/.92 var(--heavy); letter-spacing: -.035em; text-transform: uppercase; }
+  h1 .not { position: relative; display: inline-block; color: var(--stamp); }
+  .lede { font-size: clamp(18px, 2vw, 20px); line-height: 1.45; color: #2d2318; max-width: 52ch; margin-top: 24px; }
+  .ctas { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 30px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 46px; padding: 12px 20px; border: 2.5px solid var(--ink); border-radius: 4px; background: var(--paper); font: 800 15px/1 var(--sans); text-transform: uppercase; letter-spacing: .05em; text-decoration: none; cursor: pointer; box-shadow: 4px 4px 0 var(--ink); transition: transform .08s, box-shadow .08s; }
+  .btn:hover { transform: translate(-1px,-1px); box-shadow: 5px 5px 0 var(--ink); }
+  .btn:active { transform: translate(3px,3px); box-shadow: 1px 1px 0 var(--ink); }
+  .btn-red { background: var(--stamp); color: #fff; border-color: var(--ink); }
+  .btn-sm { min-height: 38px; padding: 8px 12px; font-size: 13px; box-shadow: 3px 3px 0 var(--ink); }
+
+  /* the label */
+  .label { background: var(--paper); border: 3px solid var(--line); border-radius: 6px; box-shadow: 0 18px 40px -20px rgba(40,25,10,.55); position: relative; transform: rotate(1.4deg); }
+  .label-row { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 2px solid var(--line); }
+  .label-row > div { padding: 12px 14px; }
+  .label-row > div + div { border-left: 2px solid var(--line); }
+  .lab { font: 700 10px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); margin-bottom: 6px; }
+  .val { font: 700 15px/1.3 var(--mono); }
+  .big-code { font: 900 54px/1 var(--heavy); letter-spacing: -.02em; }
+  .barcode { height: 64px; margin: 14px; background: repeating-linear-gradient(90deg, var(--ink) 0 2px, transparent 2px 4px, var(--ink) 4px 7px, transparent 7px 8px, var(--ink) 8px 9px, transparent 9px 13px, var(--ink) 13px 16px, transparent 16px 17px); }
+  .barcode-num { font: 700 13px/1 var(--mono); letter-spacing: .35em; text-align: center; padding-bottom: 14px; }
+  .stamp { position: absolute; font: 900 34px/1 var(--heavy); color: var(--stamp); border: 5px solid var(--stamp); border-radius: 8px; padding: 8px 14px; text-transform: uppercase; letter-spacing: .02em; transform: rotate(-14deg); opacity: .9; mix-blend-mode: multiply;
+    -webkit-mask-image: radial-gradient(circle at 20% 30%, #000 0 55%, transparent 56%), radial-gradient(#000 60%, rgba(0,0,0,.6) 100%);
+    -webkit-mask-size: 6px 6px, 100% 100%; -webkit-mask-composite: source-over; }
+  .label .stamp { right: 26px; top: 178px; }
+  .stamp.small { font-size: 15px; border-width: 3px; padding: 4px 8px; border-radius: 5px; position: static; display: inline-block; transform: rotate(-4deg); }
+  @media (max-width: 900px) { .hero-grid { grid-template-columns: 1fr; } .label { transform: none; } }
+
+  /* stat strip as a packing slip */
+  .slip { margin-top: 56px; background: var(--paper); border: 2.5px solid var(--line); border-radius: 4px; display: grid; grid-template-columns: repeat(4, 1fr); }
+  .slip > div { padding: 18px 20px; }
+  .slip > div + div { border-left: 2px dashed var(--rule); }
+  .slip b { display: block; font: 900 40px/1 var(--heavy); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .slip b.red { color: var(--stamp); }
+  .slip span { font: 700 12px/1.3 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--ink-2); display: block; margin-top: 8px; }
+  @media (max-width: 760px) { .slip { grid-template-columns: 1fr 1fr; } .slip > div:nth-child(3) { border-left: 0; } .slip > div:nth-child(n+3) { border-top: 2px dashed var(--rule); } .slip b { font-size: 32px; } }
+
+  section { padding: 80px 0; scroll-margin-top: 40px; }
+  .sec-head { margin-bottom: 36px; display: grid; gap: 14px; }
+  h2 { font: 900 clamp(32px, 4.6vw, 52px)/1 var(--heavy); letter-spacing: -.03em; text-transform: uppercase; max-width: 20ch; }
+  .sec-lede { font-size: 18px; color: #2d2318; max-width: 60ch; }
+
+  /* causes as box flaps */
+  .causes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .cause { background: var(--paper); border: 2.5px solid var(--line); border-radius: 4px; padding: 22px; position: relative; }
+  .cause .n { font: 900 13px/1 var(--mono); letter-spacing: .12em; color: var(--stamp); }
+  .cause h3 { font: 800 21px/1.15 var(--sans); text-transform: uppercase; margin: 12px 0 10px; letter-spacing: .01em; }
+  .cause p { color: var(--ink-2); font-size: 15px; }
+  .cause a.src { display: block; margin-top: 14px; font: 12px/1.4 var(--mono); color: var(--ink-3); }
+  @media (max-width: 860px) { .causes { grid-template-columns: 1fr; } }
+
+  /* demo */
+  .desk { background: var(--paper); border: 3px solid var(--line); border-radius: 6px; overflow: hidden; box-shadow: 0 30px 60px -36px rgba(40,25,10,.7); }
+  .desk-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 2.5px solid var(--line); background: #f6f0e4; font: 700 13px/1.3 var(--mono); text-transform: uppercase; letter-spacing: .06em; }
+  .desk-bar .tabs { display: inline-flex; border: 2px solid var(--line); border-radius: 4px; overflow: hidden; }
+  .desk-bar .tabs button { border: 0; background: transparent; padding: 8px 12px; cursor: pointer; font: 800 12px/1 var(--mono); text-transform: uppercase; letter-spacing: .06em; min-height: 36px; }
+  .desk-bar .tabs button + button { border-left: 2px solid var(--line); }
+  .desk-bar .tabs button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+  .desk-body { display: grid; grid-template-columns: 380px 1fr; min-height: 640px; }
+  .list { border-right: 2.5px solid var(--line); max-height: 760px; overflow: auto; background: #fbf8f1; }
+  .list-head { padding: 12px 16px; font: 700 12px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--ink-3); display: flex; justify-content: space-between; }
+  .o-btn { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; width: 100%; text-align: left; border: 0; border-top: 1.5px dashed var(--rule); background: transparent; padding: 14px 16px; cursor: pointer; }
+  .o-btn:hover { background: #f4ecdc; }
+  .o-btn[aria-current="true"] { background: #efe4cf; box-shadow: inset 5px 0 0 var(--stamp); }
+  .o-num { font: 800 17px/1.1 var(--mono); }
+  .o-amt { font: 800 15px/1.1 var(--mono); text-align: right; font-variant-numeric: tabular-nums; }
+  .o-meta { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; color: var(--ink-2); }
+  .tag { display: inline-block; font: 800 10.5px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; padding: 4px 6px; border-radius: 3px; border: 1.5px solid currentColor; }
+  .tag.high { color: var(--stamp); background: var(--stamp-soft); }
+  .tag.medium { color: var(--amber); background: var(--amber-soft); }
+  .tag.ok { color: var(--green); background: var(--green-soft); }
+  .tag.muted { color: var(--ink-3); }
+
+  .view { padding: 24px 28px 28px; min-width: 0; position: relative; }
+  .v-head { display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; align-items: flex-start; border-bottom: 2.5px solid var(--line); padding-bottom: 18px; }
+  .v-head h3 { font: 900 40px/1 var(--heavy); letter-spacing: -.02em; }
+  .v-sub { font: 14px/1.4 var(--mono); color: var(--ink-2); margin-top: 8px; }
+  .risk { text-align: right; }
+  .risk b { font: 900 34px/1 var(--heavy); color: var(--stamp); font-variant-numeric: tabular-nums; }
+  .risk small { display: block; font: 700 11px/1.2 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--ink-3); margin-top: 6px; }
+  .v-head { display: grid; grid-template-columns: 1fr auto; }
+  .stamp.mid { position: static; display: inline-block; font-size: 18px; border-width: 3.5px; padding: 5px 10px; border-radius: 6px; transform: rotate(-6deg); margin-left: 12px; vertical-align: 8px; }
+  .issues { list-style: none; margin: 20px 0 0; padding: 0; display: grid; gap: 10px; }
+  .issues li { border: 2px solid var(--line); border-radius: 4px; padding: 12px 14px; display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: start; background: #fff; }
+  .issues li .msg { font-size: 15px; }
+  .issues li .amt { font: 800 14px/1.4 var(--mono); white-space: nowrap; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 26px; }
+  @media (max-width: 1100px) { .grid2 { grid-template-columns: 1fr; } }
+  .cap { font: 800 12px/1 var(--mono); text-transform: uppercase; letter-spacing: .1em; color: var(--ink-3); margin-bottom: 10px; }
+  table.pick { width: 100%; border-collapse: collapse; font: 14px/1.4 var(--mono); border: 2px solid var(--line); }
+  table.pick th, table.pick td { padding: 9px 10px; border-bottom: 1.5px dashed var(--rule); text-align: left; }
+  table.pick th { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; background: #f6f0e4; border-bottom: 2px solid var(--line); }
+  table.pick td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  table.pick tr.bad td { background: var(--stamp-soft); }
+  table.pick tr.warn td { background: var(--amber-soft); }
+  .ship-list { font: 13px/1.6 var(--mono); color: var(--ink-2); margin-top: 10px; }
+  .acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+  .done { margin-top: 12px; min-height: 22px; font: 700 14px/1.4 var(--mono); color: var(--green); }
+  .orph { padding: 14px 16px; border-top: 2.5px solid var(--line); background: #fff6f4; }
+  .orph .cap { color: var(--stamp); }
+  .orph p { font-size: 14px; margin-top: 6px; }
+  .desk-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; border-top: 2.5px solid var(--line); background: #f6f0e4; }
+  .desk-foot .l { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .desk-foot .meta { font: 12px/1.4 var(--mono); color: var(--ink-2); }
+  .desk-foot .err { color: var(--stamp); }
+  @media (max-width: 880px) {
+    .desk-body { grid-template-columns: 1fr; }
+    .list { border-right: 0; border-bottom: 2.5px solid var(--line); max-height: 400px; }
+    .view { padding: 20px 16px; }
+    .v-head { grid-template-columns: 1fr; }
+    .issues li { grid-template-columns: 1fr auto; }
+    .issues li .msg { grid-column: 1 / -1; grid-row: 2; }
+    .risk { text-align: left; }
+    .v-head h3 { font-size: 32px; }
+  }
+
+  /* workflow as conveyor */
+  .belt { background: var(--ink); color: #f6efe2; border-radius: 6px; padding: 26px; border: 3px solid var(--line); }
+  .belt-head { display: flex; flex-wrap: wrap; gap: 14px; justify-content: space-between; align-items: center; margin-bottom: 18px; font: 13px/1.4 var(--mono); color: #c9bfae; }
+  .belt .btn { background: var(--kraft); }
+  .belt-scroll { overflow-x: auto; padding-bottom: 6px; }
+  .belt-scroll svg { display: block; min-width: 920px; width: 100%; height: auto; }
+  .wline { stroke: #6d6254; stroke-width: 2; fill: none; }
+  .wmove { stroke: var(--kraft); stroke-width: 3; fill: none; stroke-dasharray: 10 12; animation: move 1.2s linear infinite; }
+  @keyframes move { to { stroke-dashoffset: -22; } }
+  .box rect { fill: #221f1b; stroke: #6d6254; stroke-width: 1.5; }
+  .box.hot rect { stroke: var(--stamp); stroke-width: 2.5; }
+  .box text { fill: #f6efe2; font: 700 13px var(--sans); }
+  .box text.s { fill: #a89d8c; font: 11px var(--mono); }
+  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 20px; }
+  .step { background: var(--paper); border: 2.5px solid var(--line); border-radius: 4px; padding: 20px; }
+  .step .n { font: 900 28px/1 var(--heavy); color: var(--stamp); }
+  .step h3 { font: 800 18px/1.2 var(--sans); text-transform: uppercase; margin: 8px 0; }
+  .step p { color: var(--ink-2); font-size: 15px; }
+  @media (max-width: 860px) { .steps { grid-template-columns: 1fr; } .belt { padding: 18px 14px; } }
+
+  /* rules */
+  table.rules { width: 100%; border-collapse: collapse; background: var(--paper); border: 2.5px solid var(--line); font-size: 15px; }
+  table.rules th, table.rules td { padding: 13px 14px; border-bottom: 1.5px dashed var(--rule); text-align: left; vertical-align: top; }
+  table.rules th { font: 800 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .1em; background: #f6f0e4; border-bottom: 2.5px solid var(--line); }
+  table.rules code { font: 700 13px var(--mono); }
+  @media (max-width: 640px) { table.rules th:nth-child(3), table.rules td:nth-child(3) { display: none; } }
+
+  /* pilot */
+  .pilot { background: var(--paper); border: 3px solid var(--line); border-radius: 6px; padding: 44px; display: grid; grid-template-columns: 1.2fr .8fr; gap: 40px; position: relative; }
+  .pilot ul { list-style: none; padding: 0; margin: 20px 0 0; display: grid; gap: 12px; }
+  .pilot li { display: grid; grid-template-columns: 22px 1fr; gap: 10px; color: var(--ink-2); }
+  .pilot li::before { content: "✓"; font: 900 16px/1.4 var(--heavy); color: var(--stamp); }
+  .pilot .side { border-left: 2.5px dashed var(--rule); padding-left: 36px; display: flex; flex-direction: column; justify-content: center; gap: 14px; }
+  .pilot .side b { font: 900 44px/1 var(--heavy); text-transform: uppercase; }
+  .pilot .side p { color: var(--ink-2); }
+  @media (max-width: 860px) { .pilot { grid-template-columns: 1fr; padding: 26px 20px; } .pilot .side { border-left: 0; padding-left: 0; border-top: 2.5px dashed var(--rule); padding-top: 22px; } }
+  footer { padding: 36px 0 56px; font: 13px/1.5 var(--mono); color: var(--kraft-ink); }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; border-top: 2px solid rgba(74,54,32,.35); padding-top: 20px; }
+  @media (max-width: 480px) { .wrap { padding: 0 16px; } section { padding: 60px 0; } .label .stamp { font-size: 24px; top: 100px; right: 12px; } .big-code { font-size: 40px; } }
+</style>
+</head>
+<body>
+
+<header class="tape">
+  <div class="wrap">
+    <a class="brand" href="#top"><span class="brand-box" aria-hidden="true"></span>Paid, Not Packed</a>
+    <nav class="nav" aria-label="Main">
+      <a href="#why" class="hide-sm">Why</a>
+      <a href="#demo">Demo</a>
+      <a href="#how">How it works</a>
+      <a href="#pilot" class="hide-sm">Pilot</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero" style="padding-bottom:40px">
+    <div class="wrap">
+      <div class="hero-grid">
+        <div>
+          <p class="kicker">For Shopify stores using a 3PL or warehouse app</p>
+          <h1>Paid.<br><span class="not">Not</span> packed.</h1>
+          <p class="lede">Every morning, an n8n workflow lines up your Shopify orders against what the warehouse actually shipped. You get one list: paid orders that never left, half-shipped boxes, double shipments and parcels sent after a refund, with the dollars at stake.</p>
+          <div class="ctas">
+            <a class="btn btn-red" href="#demo">Run the demo</a>
+            <a class="btn" href="#how">See the n8n workflow</a>
+          </div>
+        </div>
+        <div class="label" aria-label="Example shipping label for an order that never shipped">
+          <div class="label-row">
+            <div><p class="lab">From</p><p class="val">Ember &amp; Oak<br>Fulfillment, Bay 4</p></div>
+            <div><p class="lab">Ship to</p><p class="val" id="hero-order">Order –<br>Paid –</p></div>
+          </div>
+          <div class="label-row">
+            <div><p class="lab">Waiting</p><p class="big-code" id="hero-age">–</p></div>
+            <div><p class="lab">Shipments found</p><p class="big-code">0</p></div>
+          </div>
+          <div class="barcode" aria-hidden="true"></div>
+          <p class="barcode-num" aria-hidden="true">1007 0000 0000</p>
+          <span class="stamp" aria-hidden="true">Not shipped</span>
+        </div>
+      </div>
+      <div class="slip" aria-live="polite">
+        <div><b class="red" id="s-not">–</b><span>Paid, never shipped</span></div>
+        <div><b id="s-flag">–</b><span>Orders need a look</span></div>
+        <div><b id="s-old">–</b><span>Oldest unshipped</span></div>
+        <div><b class="red" id="s-risk">–</b><span>Revenue at risk</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="why" style="padding-top:40px">
+    <div class="wrap">
+      <div class="sec-head">
+        <p class="kicker">Why orders go missing</p>
+        <h2>The sync says OK. The box never moved.</h2>
+        <p class="sec-lede">Order connectors fail quietly. Nobody notices until the customer emails "where is my order?" or the chargeback lands. Three causes show up again and again in 3PL and connector help docs:</p>
+      </div>
+      <div class="causes">
+        <div class="cause"><p class="n">01</p><h3>Filtered out</h3><p>The order's payment status didn't match the connector's filter, or it was created before the sync's start time, so it was never sent to the warehouse.</p><a class="src" href="https://docs.celigo.com/hc/en-us/articles/49643831781531" target="_blank" rel="noopener">Celigo: Shopify order flow errors</a></div>
+        <div class="cause"><p class="n">02</p><h3>Half shipped</h3><p>One item ships, the rest is backordered, and the remaining units go unnoticed. Some stores also see shipped orders flip back to unfulfilled and get shipped twice.</p><a class="src" href="https://community.shopify.com/t/how-do-you-keep-track-of-unfulfilled-orders-and-failed-payments/630899" target="_blank" rel="noopener">Shopify Community: tracking unfulfilled orders</a></div>
+        <div class="cause"><p class="n">03</p><h3>Stuck in between</h3><p>Fraud holds, unlinked products and bad addresses stop orders between payment and the warehouse, and nothing alerts you.</p><a class="src" href="https://pipe17.com/blog/orders-not-reaching-3pl/" target="_blank" rel="noopener">Pipe17: why orders don't reach your 3PL</a></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="demo" style="padding-top:0">
+    <div class="wrap">
+      <div class="sec-head">
+        <p class="kicker">Live demo · runs in your browser</p>
+        <h2>Tuesday, 9 AM. What didn't ship?</h2>
+        <p class="sec-lede">Fictional orders from a fictional candle store. Open an order, compare ordered vs shipped, and decide. Load your own Shopify and warehouse CSV exports to try it on real data. Nothing leaves your browser.</p>
+      </div>
+      <div class="desk">
+        <div class="desk-bar">
+          <span>Ember &amp; Oak · <span id="now-label"></span></span>
+          <div class="tabs" role="group" aria-label="Filter">
+            <button type="button" data-f="flagged" aria-pressed="true">Flagged</button>
+            <button type="button" data-f="all" aria-pressed="false">All orders</button>
+          </div>
+        </div>
+        <div class="desk-body">
+          <div>
+            <div class="list" id="list" aria-label="Orders"></div>
+            <div class="orph" id="orph" hidden></div>
+          </div>
+          <div class="view" id="view" aria-live="polite"></div>
+        </div>
+        <div class="desk-foot">
+          <div class="l">
+            <label class="btn btn-sm" for="f-orders">Shopify orders CSV</label><input class="sr" id="f-orders" type="file" accept=".csv,text/csv">
+            <label class="btn btn-sm" for="f-ships">Warehouse CSV</label><input class="sr" id="f-ships" type="file" accept=".csv,text/csv">
+            <button type="button" class="btn btn-sm" id="reset">Reset sample</button>
+            <button type="button" class="btn btn-sm btn-red" id="export">Export list</button>
+          </div>
+          <p class="meta"><span id="meta"></span> <span class="err" id="errs"></span></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how" style="padding-top:0">
+    <div class="wrap">
+      <div class="sec-head">
+        <p class="kicker">How it works</p>
+        <h2>One n8n workflow. Runs before you open the shop.</h2>
+        <p class="sec-lede">Shopify and your 3PL's API in, one Slack digest and one Google Sheet out. The matching code in n8n is the same rules file this demo runs.</p>
+      </div>
+      <div class="belt">
+        <div class="belt-head"><span>9 nodes · validated with n8n-mcp · add your own credentials</span><a class="btn btn-sm" href="n8n/paid-not-packed-workflow.json" download>Download workflow JSON</a></div>
+        <div class="belt-scroll" tabindex="0" aria-label="n8n workflow diagram, scrolls sideways on small screens">
+          <svg viewBox="0 0 1120 280" role="img" aria-labelledby="wf-t">
+            <title id="wf-t">Every day at 8 AM: get Shopify orders from the last 14 days and 3PL shipments, reconcile them, then post a Slack digest and update a Google Sheet if anything is flagged.</title>
+            <path class="wline" d="M150 140 L180 140"/>
+            <path class="wline" d="M320 140 C345 140,345 70,370 70"/>
+            <path class="wline" d="M320 140 C345 140,345 210,370 210"/>
+            <path class="wline" d="M510 70 C535 70,535 140,560 140"/>
+            <path class="wline" d="M510 210 C535 210,535 140,560 140"/>
+            <path class="wline" d="M700 140 L740 140"/>
+            <path class="wline" d="M880 140 C905 140,905 70,930 70"/>
+            <path class="wline" d="M880 140 C905 140,905 210,930 210"/>
+            <path class="wmove" d="M150 140 L180 140 M320 140 C345 140,345 70,370 70 M510 70 C535 70,535 140,560 140 L700 140 M740 140 L880 140 C905 140,905 70,930 70"/>
+            <g class="box" transform="translate(10,110)"><rect width="140" height="60" rx="6"/><text x="14" y="26">Every day 8 AM</text><text class="s" x="14" y="44">Schedule</text></g>
+            <g class="box" transform="translate(180,110)"><rect width="140" height="60" rx="6"/><text x="14" y="26">Set window</text><text class="s" x="14" y="44">last 14 days</text></g>
+            <g class="box" transform="translate(370,40)"><rect width="140" height="60" rx="6"/><text x="14" y="26">Shopify orders</text><text class="s" x="14" y="44">Shopify node</text></g>
+            <g class="box" transform="translate(370,180)"><rect width="140" height="60" rx="6"/><text x="14" y="26">3PL shipments</text><text class="s" x="14" y="44">HTTP Request</text></g>
+            <g class="box" transform="translate(560,110)"><rect width="140" height="60" rx="6"/><text x="14" y="26">Wait for both</text><text class="s" x="14" y="44">Merge</text></g>
+            <g class="box hot" transform="translate(740,110)"><rect width="140" height="60" rx="6"/><text x="14" y="26">Reconcile</text><text class="s" x="14" y="44">Code · rules.js</text></g>
+            <g class="box" transform="translate(930,40)"><rect width="180" height="60" rx="6"/><text x="14" y="26">Anything flagged?</text><text class="s" x="14" y="44">IF → Slack digest</text></g>
+            <g class="box" transform="translate(930,180)"><rect width="180" height="60" rx="6"/><text x="14" y="26">Order log</text><text class="s" x="14" y="44">Google Sheets upsert</text></g>
+            <text x="10" y="268" fill="#a89d8c" font-size="12" font-family="Courier New, monospace">Read-only on Shopify and the 3PL. The workflow never cancels, refunds or re-ships by itself.</text>
+          </svg>
+        </div>
+      </div>
+      <div class="steps">
+        <div class="step"><p class="n">1</p><h3>Pull both sides</h3><p>Shopify orders from the last 14 days and your 3PL's shipments (ShipBob, ShipStation, ShipHero or a CSV drop) arrive together every morning.</p></div>
+        <div class="step"><p class="n">2</p><h3>Count every unit</h3><p>Each order is compared SKU by SKU: ordered vs shipped, payment status, cancellations, and the ZIP code on the box vs the order.</p></div>
+        <div class="step"><p class="n">3</p><h3>One digest, you decide</h3><p>Slack gets the flagged orders with dollars at risk. The Sheet keeps the history and your decision column, which the workflow never overwrites.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="rules" style="padding-top:0">
+    <div class="wrap">
+      <div class="sec-head"><p class="kicker">No black box</p><h2>Eight checks. Every flag says why.</h2></div>
+      <table class="rules">
+        <thead><tr><th>Flag</th><th>Means</th><th>Money at risk</th></tr></thead>
+        <tbody>
+          <tr><td><span class="tag high">Not shipped</span></td><td>Paid more than 48 hours ago, nothing shipped</td><td>Order total</td></tr>
+          <tr><td><span class="tag medium">Late soon</span></td><td>Paid 24–48 hours ago, nothing shipped yet</td><td>–</td></tr>
+          <tr><td><span class="tag medium">Partial</span></td><td>Some units shipped, some are still missing after 48 hours</td><td>Missing units</td></tr>
+          <tr><td><span class="tag high">Over-shipped</span></td><td>More units than ordered, or a SKU that wasn't ordered</td><td>Extra units</td></tr>
+          <tr><td><span class="tag high">Duplicate</span></td><td>Two shipments each covering the full order</td><td>Order total per extra box</td></tr>
+          <tr><td><span class="tag high">After cancel</span></td><td>Refunded, voided or cancelled, but it shipped</td><td>Shipped units</td></tr>
+          <tr><td><span class="tag medium">Status drift</span></td><td>Shopify's fulfillment status disagrees with the warehouse</td><td>–</td></tr>
+          <tr><td><span class="tag medium">ZIP mismatch</span></td><td>Box went to a different ZIP than the order</td><td>–</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="pilot" style="padding-top:0">
+    <div class="wrap">
+      <div class="pilot">
+        <div>
+          <p class="kicker">Free check</p>
+          <h2>Send two exports. Get your missing orders back.</h2>
+          <ul>
+            <li>Export the last 30 days of Shopify orders and your warehouse shipments. Read-only, nothing is changed.</li>
+            <li>Within 48 hours you get the flagged list with dollars at risk and the likely cause for each.</li>
+            <li>Want it every morning? I set up this workflow on your own n8n, Shopify and Slack, with a written handover.</li>
+          </ul>
+        </div>
+        <div class="side">
+          <b>30 days</b>
+          <p>of orders is usually enough to show whether your connector is leaking.</p>
+          <a class="btn btn-red" href="https://github.com/velbergantin" target="_blank" rel="noopener">Ask for the free check</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap"><span>Paid, Not Packed · portfolio demo by Vel. Store, customers and orders are fictional.</span><span>n8n · Shopify · 3PL API · Slack · Google Sheets</span></div>
+</footer>
+
+<script src="rules.js"></script>
+<script>
+(function () {
+  const R = window.PaidNotPacked;
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const money = c => '$' + R.formatCents(c);
+  const LABEL = { NOT_SHIPPED: 'Not shipped', LATE_SOON: 'Late soon', PARTIAL_SHIPMENT: 'Partial', OVER_SHIPPED: 'Over-shipped', DUPLICATE_SHIPMENT: 'Duplicate', SHIPPED_AFTER_CANCEL: 'After cancel', STATUS_DRIFT: 'Status drift', ZIP_MISMATCH: 'ZIP mismatch' };
+  const STAMP = { NOT_SHIPPED: 'Not shipped', DUPLICATE_SHIPMENT: 'Shipped twice', SHIPPED_AFTER_CANCEL: 'Refunded!', OVER_SHIPPED: 'Too many', PARTIAL_SHIPMENT: 'Half packed' };
+  let tz = 'America/New_York';
+  let src = {}, st = {}, timer = 0;
+
+  function load(ordersText, shipsText, now) {
+    clearTimeout(timer);
+    const o = R.parseOrders(ordersText), s = R.parseShipments(shipsText);
+    const nowMs = now ?? Date.now(); // uploads are checked against the real clock; only the sample uses a fixed one
+    const res = R.reconcile(o.orders, s.shipments, { now: nowMs, slaHours: 48 });
+    src = { ordersText, shipsText };
+    const flagged = res.results.filter(r => r.issues.length);
+    st = { ...res, now: nowMs, filter: 'flagged', decisions: {}, errors: [...o.errors.map(e => ({ ...e, file: 'orders' })), ...s.errors.map(e => ({ ...e, file: 'warehouse' }))], sel: flagged[0]?.order.key ?? res.results[0]?.order.key };
+    render();
+  }
+
+  function fmtTime(ms, opts) { return new Date(ms).toLocaleString('en-US', { timeZone: tz, ...opts }); }
+  function hrs(h) { return h >= 48 ? Math.floor(h / 24) + 'd ' + (h % 24) + 'h' : h + 'h'; }
+
+  function render() {
+    const s = st.summary;
+    $('s-not').textContent = s.notShipped;
+    $('s-flag').textContent = s.flagged + s.orphans;
+    $('s-old').textContent = s.oldestUnshippedHours ? hrs(s.oldestUnshippedHours) : '0h';
+    $('s-risk').textContent = money(s.atRisk);
+    const hero = st.results.find(r => r.issues.some(i => i.code === 'NOT_SHIPPED'));
+    $('hero-age').textContent = hero ? hrs(hero.ageHours) : '–';
+    if (hero) $('hero-order').innerHTML = `Order ${esc(hero.order.number)}<br>Paid ${esc(fmtTime(hero.order.createdAt, { month: 'short', day: 'numeric' }))}`;
+    document.querySelector('.barcode-num').textContent = hero ? hero.order.key.padEnd(4, '0') + ' 0000 0000' : '';
+    $('now-label').textContent = fmtTime(st.now, { weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+    $('meta').textContent = `${s.orders} orders · ${s.flagged} flagged · ${s.orphans} unknown shipment${s.orphans === 1 ? '' : 's'}`;
+    $('errs').textContent = st.errors.length ? '· skipped ' + st.errors.map(e => `${e.file} row ${e.row}: ${e.message}`).join('; ') : '';
+    document.querySelectorAll('[data-f]').forEach(b => b.setAttribute('aria-pressed', b.dataset.f === st.filter));
+    renderList(); renderView(); renderOrphans();
+  }
+
+  function worst(r) { return r.issues.find(i => i.severity === 'high') || r.issues[0]; }
+
+  function renderList() {
+    const rows = st.filter === 'flagged' ? st.results.filter(r => r.issues.length) : st.results;
+    $('list').innerHTML = `<div class="list-head"><span>${rows.length} ${st.filter === 'flagged' ? 'flagged' : 'orders'}</span><span>at risk</span></div>` + rows.map(r => {
+      const d = st.decisions[r.order.key];
+      const tags = d ? `<span class="tag ok">${esc(d.status)}</span>` : r.issues.length ? r.issues.map(i => `<span class="tag ${i.severity}">${esc(LABEL[i.code] || i.code)}</span>`).join('') : '<span class="tag ok">Matched</span>';
+      return `<button type="button" class="o-btn" data-k="${esc(r.order.key)}" aria-current="${r.order.key === st.sel}">
+        <span class="o-num">${esc(r.order.number)}</span><span class="o-amt">${r.atRisk ? money(r.atRisk) : '–'}</span>
+        <span class="o-meta">${tags}<span>${esc(r.order.customer)} · ${hrs(r.ageHours)} old</span></span></button>`;
+    }).join('');
+  }
+
+  function renderView() {
+    const r = st.results.find(x => x.order.key === st.sel);
+    if (!r) { $('view').innerHTML = '<p class="v-sub">Pick an order.</p>'; return; }
+    const o = r.order, w = worst(r), d = st.decisions[o.key];
+    const stamp = w && STAMP[w.code];
+    const bad = new Set(r.shipped.filter(x => x.shipped > x.ordered).map(x => x.sku));
+    $('view').innerHTML = `
+      <div class="v-head">
+        <div><h3>${esc(o.number)}${stamp && !d ? `<span class="stamp mid" aria-hidden="true">${esc(stamp)}</span>` : ''}</h3><p class="v-sub">${esc(o.customer)} · ${esc(o.email)} · ZIP ${esc(o.zip)}<br>Paid status: ${esc(o.financialStatus)} · Shopify says: ${esc(o.fulfillmentStatus)} · placed ${fmtTime(o.createdAt, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</p></div>
+        <div class="risk"><b>${r.atRisk ? money(r.atRisk) : '$0'}</b><small>at risk · order ${money(o.total)}</small></div>
+      </div>
+      ${r.issues.length ? `<ul class="issues">${r.issues.map(i => `<li><span class="tag ${i.severity}">${esc(LABEL[i.code] || i.code)}</span><span class="msg">${esc(i.message)}</span><span class="amt">${i.amount ? money(i.amount) : ''}</span></li>`).join('')}</ul>` : '<p class="v-sub" style="margin-top:18px">Every unit is accounted for. Nothing to do.</p>'}
+      <div class="grid2">
+        <div>
+          <p class="cap">Ordered vs shipped</p>
+          <table class="pick"><thead><tr><th>SKU</th><th>Ordered</th><th>Shipped</th></tr></thead><tbody>
+          ${r.shipped.map(x => `<tr class="${x.shipped > x.ordered ? 'bad' : x.shipped < x.ordered ? 'warn' : ''}"><td>${esc(x.sku)}</td><td class="n">${x.ordered}</td><td class="n">${x.shipped}</td></tr>`).join('')}
+          </tbody></table>
+          <p class="ship-list">${r.shipments.length ? 'Shipments: ' + r.shipments.map(esc).join(', ') : 'No shipments found for this order.'}</p>
+        </div>
+        <div>
+          <p class="cap">Decide</p>
+          <p style="font-size:15px;color:var(--ink-2)">The workflow never acts on its own. In production you record this in the order log's decision column. Here it stays in your browser until you export.</p>
+          <div class="acts">
+            <button type="button" class="btn btn-sm btn-red" data-d="resent">Re-sent to 3PL</button>
+            <button type="button" class="btn btn-sm" data-d="refunded">Refunded</button>
+            <button type="button" class="btn btn-sm" data-d="resolved">Resolved</button>
+            <button type="button" class="btn btn-sm" data-d="ignored">Ignore</button>
+          </div>
+          <p class="done" role="status">${d ? `Marked “${esc(d.status)}”. Demo only: included when you click Export list.` : ''}</p>
+        </div>
+      </div>`;
+  }
+
+  function renderOrphans() {
+    const el = $('orph');
+    if (!st.orphans.length) { el.hidden = true; return; }
+    el.hidden = false;
+    el.innerHTML = `<p class="cap">Shipped, but no matching order (${st.orphans.length})</p>` + st.orphans.map(x => `<p><b>${esc(x.shipmentId)}</b> · ${esc(x.message)}</p>`).join('');
+  }
+
+  $('list').addEventListener('click', e => { const b = e.target.closest('.o-btn'); if (!b) return; clearTimeout(timer); st.sel = b.dataset.k; renderList(); renderView(); if (matchMedia('(max-width: 880px)').matches) $('view').scrollIntoView({ block: 'start' }); });
+  $('view').addEventListener('click', e => {
+    const b = e.target.closest('[data-d]'); if (!b) return;
+    const key = st.sel;
+    st.decisions[key] = { status: b.dataset.d, note: '' };
+    renderList(); renderView();
+    const flagged = st.results.filter(r => r.issues.length && !st.decisions[r.order.key]);
+    clearTimeout(timer);
+    if (flagged.length) timer = setTimeout(() => { if (st.sel === key) { st.sel = flagged[0].order.key; renderList(); renderView(); } }, 900);
+  });
+  document.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { clearTimeout(timer); st.filter = b.dataset.f; render(); });
+  const sample = () => { tz = 'America/New_York'; load(R.SAMPLE_ORDERS_CSV, R.SAMPLE_SHIPMENTS_CSV, Date.parse(R.SAMPLE_NOW)); };
+  $('reset').onclick = sample;
+  $('f-orders').onchange = async e => { const f = e.target.files[0]; if (f) { tz = undefined; load(await f.text(), src.shipsText); } e.target.value = ''; };
+  $('f-ships').onchange = async e => { const f = e.target.files[0]; if (f) { tz = undefined; load(src.ordersText, await f.text()); } e.target.value = ''; };
+  $('export').onclick = () => {
+    const blob = new Blob([R.toReportCSV(st.results, st.orphans, st.decisions)], { type: 'text/csv' });
+    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blob), download: 'paid-not-packed.csv' });
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  sample();
+})();
+</script>
+</body>
+</html>

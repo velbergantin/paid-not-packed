@@ -1,0 +1,345 @@
+{
+  "name": "Paid, Not Packed - daily order vs 3PL check",
+  "nodes": [
+    {
+      "id": "p1",
+      "name": "Every day 8 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "p2",
+      "name": "Set window",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "w1",
+              "name": "orders_since",
+              "value": "={{ $now.minus({ days: 30 }).toISO() }}",
+              "type": "string"
+            },
+            {
+              "id": "w2",
+              "name": "ships_since",
+              "value": "={{ $now.minus({ days: 14 }).toISO() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "p3",
+      "name": "Shopify orders",
+      "type": "n8n-nodes-base.shopify",
+      "typeVersion": 1,
+      "position": [
+        440,
+        80
+      ],
+      "parameters": {
+        "authentication": "accessToken",
+        "resource": "order",
+        "operation": "getAll",
+        "returnAll": true,
+        "options": {
+          "createdAtMin": "={{ $json.orders_since }}",
+          "status": "any"
+        }
+      },
+      "alwaysOutputData": true,
+      "notes": "Orders reach back 30 days so shipments from the last 14 days still find older orders. alwaysOutputData keeps the run going when there are no orders.",
+      "credentials": {
+        "shopifyAccessTokenApi": {
+          "id": "REPLACE_ME",
+          "name": "Shopify (read orders)"
+        }
+      }
+    },
+    {
+      "id": "p4",
+      "name": "3PL shipments",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        320
+      ],
+      "notes": "Point this at your 3PL (ShipBob, ShipStation, ShipHero). Map the response to shipment_id, order_number, shipped_at, carrier, tracking, zip, items[{sku, qty}].",
+      "parameters": {
+        "url": "https://api.your-3pl.example/v1/shipments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "shipped_after",
+              "value": "={{ $json.ships_since }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "REPLACE_ME",
+          "name": "3PL API key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "p5",
+      "name": "Wait for both",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "p6",
+      "name": "Reconcile",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        200
+      ],
+      "notes": "Why Code: embeds the same rules.js the public demo runs (generated, do not hand-edit).",
+      "parameters": {
+        "jsCode": "const module = { exports: {} };\n(function () {\n  'use strict';\n\n  const orderColumns = 'order_number,created_at,financial_status,fulfillment_status,customer,email,zip,sku,qty,line_total';\n  const shipmentColumns = 'shipment_id,order_number,shipped_at,carrier,tracking,zip,sku,qty';\n  const hour = 3600000;\n  const key = value => value.trim().toLowerCase();\n  const orderKey = value => key(value.trim().replace(/^#/, ''));\n  const zipKey = value => value.replace(/\\s/g, '').toLowerCase().slice(0, 5);\n\n  function* records(text) {\n    text = text.replace(/^\\uFEFF/, '');\n    let fields = [], field = '', state = '', invalid = false, raw = '', row = 1;\n    for (let i = 0; i <= text.length; i++) {\n      const char = text[i];\n      if (state === 'quoted' && char !== undefined) {\n        raw += char;\n        if (char !== '\"') field += char;\n        else if (text[i + 1] === '\"') { field += '\"'; i++; }\n        else state = 'closed';\n      } else if (char === undefined || char === '\\r' || char === '\\n') {\n        if (raw.trim()) yield { row, fields: [...fields, field], invalid: invalid || state === 'quoted' };\n        if (char === '\\r' && text[i + 1] === '\\n') i++;\n        fields = [];\n        field = state = raw = '';\n        invalid = false;\n        row++;\n      } else {\n        raw += char;\n        if (char === ',') { fields.push(field); field = state = ''; }\n        else if (char === '\"' && !state) state = 'quoted';\n        else {\n          if (char === '\"' || state === 'closed') invalid = true;\n          field += char;\n          state = 'plain';\n        }\n      }\n    }\n  }\n\n  function parse(text, columns, read) {\n    const errors = [];\n    const input = records(text);\n    const header = input.next().value;\n    const names = header?.fields.map(key) ?? [];\n    const required = columns.split(',');\n    if (!header || header.invalid || required.some(name => !names.includes(name)) || new Set(names).size !== names.length) {\n      return [{ row: 1, message: 'Missing or invalid required CSV headers.' }];\n    }\n    for (const { row, fields, invalid } of input) {\n      if (invalid || fields.length !== names.length) {\n        errors.push({ row, message: 'Invalid CSV record or column count.' });\n        continue;\n      }\n      const values = Object.fromEntries(names.map((name, i) => [name, fields[i]]));\n      const message = read(values, row);\n      if (message) errors.push({ row, message });\n    }\n    return errors;\n  }\n\n  function date(value) {\n    const iso = value.trim();\n    const parts = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.\\d+)?)?(?:Z|[+-]\\d{2}:?\\d{2})$/i.exec(iso);\n    if (!parts) return NaN;\n    const [, y, m, d, h, min, sec = '0'] = parts;\n    const calendar = new Date(0);\n    calendar.setUTCFullYear(+y, +m - 1, +d);\n    if (+m < 1 || +m > 12 || calendar.getUTCDate() !== +d || +h > 23 || +min > 59 || +sec > 59) return NaN;\n    return Date.parse(iso);\n  }\n\n  function quantity(value) {\n    const qty = Number(value);\n    return /^\\d+$/.test(value.trim()) && Number.isSafeInteger(qty) && qty > 0 ? qty : NaN;\n  }\n\n  function money(value) {\n    const parts = /^(-?)(\\d+|\\d{1,3}(?:,\\d{3})+)(?:\\.(\\d{1,2}))?$/.exec(value.trim());\n    if (!parts) return NaN;\n    const [, sign, whole, fraction = ''] = parts;\n    const cents = Number(sign + whole.replace(/,/g, '') + fraction.padEnd(2, '0'));\n    return Number.isSafeInteger(cents) ? cents : NaN;\n  }\n\n  function parseOrders(text) {\n    const byKey = new Map();\n    const errors = parse(text, orderColumns, (v, row) => {\n      const number = v.order_number.trim();\n      const fields = {\n        createdAt: date(v.created_at), financialStatus: key(v.financial_status),\n        fulfillmentStatus: key(v.fulfillment_status), customer: v.customer, email: v.email, zip: v.zip\n      };\n      const qty = quantity(v.qty), lineTotal = money(v.line_total), id = orderKey(number);\n      if (!id || !key(v.sku) || !Number.isFinite(fields.createdAt) || !Number.isFinite(qty) || !Number.isFinite(lineTotal) ||\n          !['paid', 'partially_refunded', 'refunded', 'voided', 'pending'].includes(fields.financialStatus) ||\n          !['unfulfilled', 'partial', 'fulfilled', 'cancelled'].includes(fields.fulfillmentStatus)) return 'Invalid order field.';\n      let order = byKey.get(id);\n      if (order && Object.keys(fields).some(name => fields[name] !== order[name])) return `Conflicting fields for order ${number}.`;\n      if (!order) {\n        order = { number, key: id, row, ...fields, lines: [], total: 0 };\n        byKey.set(id, order);\n      }\n      order.lines.push({ sku: v.sku.trim(), qty, lineTotal });\n      order.total += lineTotal;\n    });\n    return { orders: [...byKey.values()], errors };\n  }\n\n  function parseShipments(text) {\n    const shipments = [];\n    const errors = parse(text, shipmentColumns, (v, row) => {\n      const id = v.shipment_id.trim(), qty = quantity(v.qty), shippedAt = date(v.shipped_at);\n      if (!id || !key(v.sku) || !Number.isFinite(qty) || !Number.isFinite(shippedAt)) return 'Invalid shipment field.';\n      shipments.push({ row, id, orderKey: orderKey(v.order_number), orderNumber: v.order_number.trim(),\n        shippedAt, carrier: v.carrier, tracking: v.tracking, zip: v.zip, sku: v.sku.trim(), qty });\n    });\n    return { shipments, errors };\n  }\n\n  function reconcile(orders, shipments, { now, slaHours = 48 }) {\n    const byOrder = new Map(orders.map(order => [order.key, []]));\n    const orphanGroups = new Map();\n    for (const line of shipments) {\n      if (line.orderKey && byOrder.has(line.orderKey)) byOrder.get(line.orderKey).push(line);\n      else {\n        if (!orphanGroups.has(line.id)) orphanGroups.set(line.id, {\n          shipmentId: line.id, orderNumber: line.orderNumber, lines: [],\n          message: `Shipment ${line.id} has no matching order${line.orderNumber ? ` for ${line.orderNumber}` : ''}.`\n        });\n        orphanGroups.get(line.id).lines.push(line);\n      }\n    }\n    const orphans = [...orphanGroups.values()];\n    const summary = { orders: orders.length, flagged: 0, clean: 0, notShipped: 0, partial: 0,\n      overShipped: 0, duplicates: 0, afterCancel: 0, drift: 0, orphans: orphans.length, atRisk: 0, oldestUnshippedHours: 0 };\n    const counters = { NOT_SHIPPED: 'notShipped', PARTIAL_SHIPMENT: 'partial', OVER_SHIPPED: 'overShipped',\n      DUPLICATE_SHIPMENT: 'duplicates', SHIPPED_AFTER_CANCEL: 'afterCancel', STATUS_DRIFT: 'drift' };\n    const results = orders.map(order => {\n      const age = (new Date(now).getTime() - order.createdAt) / hour;\n      const ageHours = Math.floor(age);\n      const lines = byOrder.get(order.key), perSku = new Map(), perShipment = new Map(), issues = [];\n      function skuRecord(sku) {\n        const id = key(sku);\n        if (!perSku.has(id)) perSku.set(id, { sku, ordered: 0, shipped: 0, lines: [], total: 0 });\n        return perSku.get(id);\n      }\n      for (const line of order.lines) {\n        const item = skuRecord(line.sku);\n        item.ordered += line.qty;\n        item.total += line.lineTotal;\n        item.lines.push(line);\n      }\n      for (const line of lines) {\n        skuRecord(line.sku).shipped += line.qty;\n        if (!perShipment.has(line.id)) perShipment.set(line.id, new Map());\n        const counts = perShipment.get(line.id), id = key(line.sku);\n        counts.set(id, (counts.get(id) ?? 0) + line.qty);\n      }\n      const items = [...perSku.values()];\n      const missing = items.filter(item => item.shipped < item.ordered);\n      const extra = items.filter(item => item.shipped > item.ordered);\n      const sent = items.filter(item => item.shipped > 0);\n      const value = (item, qty) => {\n        let cents = 0;\n        for (const line of item.lines) {\n          const count = Math.min(qty, line.qty);\n          cents += Math.floor(line.lineTotal / line.qty) * count;\n          qty -= count;\n        }\n        return cents + qty * (item.ordered ? Math.floor(item.total / item.ordered) : 0);\n      };\n      function issue(code, severity, description, affected, amount = 0) {\n        const detail = affected.map(item => `${item.sku} (${item.ordered} ordered, ${item.shipped} shipped)`).join(', ');\n        issues.push({ code, severity, message: `Order ${order.number} is ${ageHours} hours old. ${description} ${detail}.`,\n          amount, skus: affected.map(item => item.sku) });\n        if (counters[code]) summary[counters[code]]++;\n      }\n      const cancelled = order.fulfillmentStatus === 'cancelled';\n      if (!lines.length && ['paid', 'partially_refunded'].includes(order.financialStatus)) {\n        summary.oldestUnshippedHours = Math.max(summary.oldestUnshippedHours, ageHours);\n        if (!cancelled && age > slaHours) issue('NOT_SHIPPED', 'high', 'This paid order is overdue and has no shipment.', missing, order.total);\n        else if (!cancelled && age < slaHours && age > slaHours / 2) issue('LATE_SOON', 'medium', 'This paid order is approaching its shipping deadline.', missing);\n      }\n      if (!cancelled && sent.some(item => item.ordered > 0) && missing.length && age > slaHours) {\n        issue('PARTIAL_SHIPMENT', 'medium', 'Some ordered units are still missing.', missing,\n          missing.reduce((sum, item) => sum + value(item, item.ordered) - value(item, item.shipped), 0));\n      }\n      if (extra.length) issue('OVER_SHIPPED', 'high', 'The warehouse shipped extra units.', extra,\n        extra.reduce((sum, item) => sum + value(item, item.shipped) - value(item, item.ordered), 0));\n      const ordered = items.filter(item => item.ordered > 0);\n      const copies = [...perShipment.values()].filter(counts => ordered.every(item => (counts.get(key(item.sku)) ?? 0) >= item.ordered)).length;\n      if (copies > 1) issue('DUPLICATE_SHIPMENT', 'high', `${copies} shipments each cover the entire order.`, ordered, (copies - 1) * order.total);\n      if (lines.length && (['refunded', 'voided'].includes(order.financialStatus) || cancelled)) {\n        issue('SHIPPED_AFTER_CANCEL', 'high', 'The warehouse shipped units on a refunded, voided, or cancelled order.', sent,\n          Math.min(order.total, sent.reduce((sum, item) => sum + value(item, item.shipped), 0)));\n      }\n      if ((order.fulfillmentStatus === 'fulfilled' && missing.length) || (order.fulfillmentStatus === 'unfulfilled' && !missing.length)) {\n        issue('STATUS_DRIFT', 'medium', 'Shopify’s fulfillment status differs from the warehouse shipments.', items);\n      }\n      const wrongZip = new Set(lines.filter(line => zipKey(line.zip) !== zipKey(order.zip)).map(line => key(line.sku)));\n      if (wrongZip.size) issue('ZIP_MISMATCH', 'medium', 'A shipment ZIP differs from the order ZIP.', items.filter(item => wrongZip.has(key(item.sku))));\n      const overShipped = issues.find(item => item.code === 'OVER_SHIPPED');\n      const duplicate = issues.find(item => item.code === 'DUPLICATE_SHIPMENT');\n      // When both issues cover extra units, use the larger amount to count those units once.\n      const overlap = overShipped && duplicate\n        ? Math.min(overShipped.amount, duplicate.amount) : 0;\n      const atRisk = issues.reduce((sum, item) => sum + item.amount, 0) - overlap;\n      summary[issues.length ? 'flagged' : 'clean']++;\n      summary.atRisk += atRisk;\n      return { order, shipped: items.map(({ sku, ordered, shipped }) => ({ sku, ordered, shipped })),\n        shipments: [...perShipment.keys()], issues, atRisk, ageHours };\n    });\n    const high = result => result.issues.some(issue => issue.severity === 'high');\n    results.sort((a, b) => high(b) - high(a) || b.atRisk - a.atRisk || a.order.createdAt - b.order.createdAt);\n    return { results, orphans, summary };\n  }\n\n  function formatCents(cents) {\n    const digits = String(Math.abs(cents)).padStart(3, '0');\n    return `${cents < 0 ? '-' : ''}${digits.slice(0, -2).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ',')}.${digits.slice(-2)}`;\n  }\n\n  function toReportCSV(results, orphans, decisions = {}) {\n    function cell(value) {\n      let text = String(value);\n      if (/^[=+\\-@\\t\\r]/.test(text)) text = \"'\" + text;\n      return /[\",\\r\\n]/.test(text) ? `\"${text.replace(/\"/g, '\"\"')}\"` : text;\n    }\n    const rows = ['order,customer,issues,at_risk,age_hours,decision,note'];\n    function add(cells, id) {\n      const decision = Object.hasOwn(decisions, id) ? decisions[id] : undefined;\n      rows.push([...cells, decision?.status ?? 'pending', decision?.note ?? ''].map(cell).join(','));\n    }\n    for (const result of results) {\n      if (result.issues.length) add([result.order.number, result.order.customer,\n        result.issues.map(issue => issue.code).join('; '), formatCents(result.atRisk), result.ageHours], result.order.key);\n    }\n    for (const orphan of orphans) {\n      const id = `orphan:${orphan.shipmentId}`;\n      add([id, '', orphan.message, '0.00', ''], id);\n    }\n    return rows.join('\\r\\n');\n  }\n\n  const SAMPLE_NOW = '2026-12-01T09:00:00-05:00';\n  const cedar = 'CNDL-CEDAR-8OZ', amber = 'CNDL-AMBER-8OZ', tray = 'TRAY-OAK-SM';\n  const sample = [\n    ['2026-11-26', 'paid', 'unfulfilled', 'Maya Chen', [[cedar, 2, '48.00'], [tray, 1, '32.00']], []],\n    ['2026-11-28', 'partially_refunded', 'unfulfilled', 'Nora Patel', [[amber, 1, '26.00']], []],\n    ['2026-11-30', 'paid', 'unfulfilled', 'Luis Rivera', [[cedar, 1, '24.00']], []],\n    ['2026-11-28', 'paid', 'partial', 'Emma Brooks', [[cedar, 2, '48.00'], [tray, 1, '32.00']], [[cedar, 1]]],\n    ['2026-11-29', 'paid', 'fulfilled', 'Noah Reed', [[amber, 1, '26.00']], [[amber, 2]]],\n    ['2026-11-29', 'paid', 'fulfilled', 'Ava Stone', [[tray, 1, '32.00']], [[tray, 1], [tray, 1, 'B']]],\n    ['2026-11-29', 'refunded', 'cancelled', 'Owen Park', [[cedar, 1, '24.00'], [tray, 1, '32.00']], [[cedar, 1]]],\n    ['2026-11-30', 'paid', 'unfulfilled', 'Zoe Bell', [[amber, 1, '26.00']], [[amber, 1]]],\n    ['2026-11-30', 'paid', 'fulfilled', 'Eli James', [[tray, 1, '32.00']], [[tray, 1, '', '10002']]],\n    ['2026-11-25', 'pending', 'unfulfilled', 'Ivy Wilson', [[cedar, 1, '24.00']], []],\n    ...['Liam Green', 'Mia Davis', 'Leo Scott', 'Ella King', 'Jack Wood', 'Aria Hill', 'Theo Adams', 'Isla Young'].map((name, i) => {\n      const sku = i % 2 ? amber : cedar;\n      const lines = [[sku, 1, i % 2 ? '26.00' : '24.00'], [tray, 1, '32.00']];\n      return ['2026-11-29', 'paid', 'fulfilled', name, lines, [[sku, 1], [tray, 1]]];\n    })\n  ];\n  const SAMPLE_ORDERS_CSV = [orderColumns, ...sample.flatMap(([day, financial, fulfillment, name, lines], i) =>\n    lines.map(line => [`#${1042 + i}`, `${day}T06:00:00-05:00`, financial, fulfillment, name,\n      `${name.toLowerCase().replace(' ', '.')}@example.com`, '10001', ...line].join(','))),\n  '#1099,invalid,paid,unfulfilled,Sam Lane,sam.lane@example.com,10001,CNDL-CEDAR-8OZ,1,24.00'].join('\\n');\n  const SAMPLE_SHIPMENTS_CSV = [shipmentColumns, ...sample.flatMap(([, , , , , lines], i) =>\n    lines.map(([sku, qty, suffix = '', zip = '10001']) => [`S${1042 + i}${suffix}`, 1042 + i,\n      '2026-11-30T12:00:00-05:00', 'UPS', `1Z000000000000${1042 + i}${suffix}`, zip, sku, qty].join(','))),\n  'S1100,,2026-11-30T12:00:00-05:00,UPS,1Z0000000000001100,10003,CNDL-AMBER-8OZ,1',\n  'S1101,1042,2026-11-30T12:00:00-05:00,UPS,1Z0000000000001101,10001,CNDL-CEDAR-8OZ,0'].join('\\n');\n\n  const api = { parseOrders, parseShipments, reconcile, formatCents, toReportCSV,\n    SAMPLE_NOW, SAMPLE_ORDERS_CSV, SAMPLE_SHIPMENTS_CSV };\n  if (typeof module === 'object' && module.exports) module.exports = api;\n  else globalThis.PaidNotPacked = api;\n})();\r\n\nconst R = module.exports;\n\n// Why Code: turns Shopify + 3PL JSON into the CSV shape rules.js validates, then runs the same reconcile() as the demo.\nconst cell = v => { const s = String(v ?? ''); return /[\",\\r\\n]/.test(s) ? '\"' + s.replace(/\"/g, '\"\"') + '\"' : s; };\nconst row = a => a.map(cell).join(',');\nconst cents = n => (Math.round(Number(n) * 100) / 100).toFixed(2);\nconst items = $input.all().map(i => i.json);\nconst orders = ['order_number,created_at,financial_status,fulfillment_status,customer,email,zip,sku,qty,line_total'];\nconst ships = ['shipment_id,order_number,shipped_at,carrier,tracking,zip,sku,qty'];\nfor (const o of items.filter(x => Array.isArray(x.line_items))) {\n  const fulfil = o.cancelled_at ? 'cancelled' : (o.fulfillment_status || 'unfulfilled');\n  const who = [o.customer?.first_name, o.customer?.last_name].filter(Boolean).join(' ');\n  for (const li of o.line_items) orders.push(row([o.name, o.created_at, o.financial_status, fulfil, who, o.email, o.shipping_address?.zip || '', li.sku, li.quantity, cents(li.price * li.quantity)]));\n}\nfor (const s of items.filter(x => x.shipment_id)) {\n  for (const it of s.items || []) ships.push(row([s.shipment_id, s.order_number, s.shipped_at, s.carrier, s.tracking, s.zip, it.sku, it.qty]));\n}\nconst po = R.parseOrders(orders.join('\\n')), ps = R.parseShipments(ships.join('\\n'));\nconst res = R.reconcile(po.orders, ps.shipments, { now: Date.now(), slaHours: 48 });\nconst out = res.results.map(r => ({ json: { order: r.order.number, customer: r.order.customer, issues: r.issues.map(i => i.code).join('; '), issues_count: r.issues.length, at_risk: R.formatCents(r.atRisk), age_hours: r.ageHours, detail: r.issues.map(i => i.message).join(' ') } }));\nfor (const o of res.orphans) out.push({ json: { order: 'orphan:' + o.shipmentId, customer: '', issues: 'ORPHAN_SHIPMENT', issues_count: 1, at_risk: '0.00', age_hours: 0, detail: o.message } });\nconst skipped = [...po.errors, ...ps.errors].length;\nif (skipped) out.push({ json: { order: 'data-check', customer: '', issues: 'ROWS_SKIPPED', issues_count: 1, at_risk: '0.00', age_hours: 0, detail: skipped + ' rows could not be read and were skipped.' } });\nconst flagged = out.filter(i => i.json.issues_count > 0);\nconst digest = ':package: *' + flagged.length + ' orders need a look today*\\n' + flagged.map(i => '• ' + i.json.order + ' (' + i.json.issues + ') $' + i.json.at_risk + ': ' + i.json.detail).join('\\n') + '\\n\\nDecide in the order log sheet. Nothing was changed in Shopify or the 3PL.';\nfor (const i of out) i.json.digest = digest;\nreturn out;"
+      }
+    },
+    {
+      "id": "p7",
+      "name": "Anything flagged?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.issues_count }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "p8",
+      "name": "Slack digest",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.3,
+      "position": [
+        1320,
+        80
+      ],
+      "executeOnce": true,
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "#orders"
+        },
+        "text": "={{ $json.digest }}",
+        "otherOptions": {}
+      },
+      "credentials": {
+        "slackOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Slack"
+        }
+      }
+    },
+    {
+      "id": "p9",
+      "name": "Order log",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1320,
+        320
+      ],
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "REPLACE_WITH_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "flags"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "matchingColumns": [
+            "order"
+          ],
+          "value": {
+            "order": "={{ $json.order }}",
+            "customer": "={{ $json.customer }}",
+            "issues": "={{ $json.issues }}",
+            "at_risk": "={{ $json.at_risk }}",
+            "age_hours": "={{ $json.age_hours }}",
+            "detail": "={{ $json.detail }}",
+            "last_seen": "={{ $now.toISO() }}"
+          }
+        },
+        "options": {}
+      },
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every day 8 AM": {
+      "main": [
+        [
+          {
+            "node": "Set window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set window": {
+      "main": [
+        [
+          {
+            "node": "Shopify orders",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "3PL shipments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shopify orders": {
+      "main": [
+        [
+          {
+            "node": "Wait for both",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3PL shipments": {
+      "main": [
+        [
+          {
+            "node": "Wait for both",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Wait for both": {
+      "main": [
+        [
+          {
+            "node": "Reconcile",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile": {
+      "main": [
+        [
+          {
+            "node": "Anything flagged?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything flagged?": {
+      "main": [
+        [
+          {
+            "node": "Slack digest",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Order log",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
