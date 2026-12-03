@@ -159,3 +159,125 @@ test('overlapping shipment issues keep their amounts and contribute only the lar
     assert.equal(summary.atRisk, atRisk);
   }
 });
+
+const splitOrderCreated = '2026-11-28T00:00:00Z';
+const firstShipment = '2026-11-28T12:00:00Z';
+const secondShipment = '2026-11-29T12:00:00Z';
+const thirdShipment = '2026-11-30T12:00:00Z';
+const splitOrderLines = [['A', 2, '48.00'], ['B', 1, '32.00']];
+const splitOrderQuantities = [{ sku: 'A', ordered: 2, shipped: 2 }, { sku: 'B', ordered: 1, shipped: 1 }];
+
+function splitOrderRows({ number = '#1001', status = 'fulfilled', lines = splitOrderLines } = {}) {
+  return lines.map(([sku, qty, total]) =>
+    `${number},${splitOrderCreated},paid,${status},A,a@example.com,10001,${sku},${qty},${total}`);
+}
+
+function shipmentRow(id, date, sku, qty, orderNumber = '1001') {
+  return `${id},${orderNumber},${date},UPS,T${id},10001,${sku},${qty}`;
+}
+
+function assertCleanOrder({ results, summary, orphans }, shipmentIds, quantities = splitOrderQuantities) {
+  assert.equal(results.length, 1);
+  const [result] = results;
+  assert.deepEqual(result.shipments, shipmentIds);
+  assert.deepEqual(result.shipped, quantities);
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.atRisk, 0);
+  assert.equal(summary.clean, 1);
+  assert.equal(summary.flagged, 0);
+  assert.equal(summary.duplicates, 0);
+  assert.equal(summary.atRisk, 0);
+  assert.deepEqual(orphans, []);
+}
+
+test('fulfills an order across two shipments on separate days', () => {
+  assertCleanOrder(run(splitOrderRows(), [
+    shipmentRow('S1', firstShipment, 'A', 2),
+    shipmentRow('S2', secondShipment, 'B', 1)
+  ]), ['S1', 'S2']);
+});
+
+test('fulfills an order when units of one SKU are split across two shipments', () => {
+  assertCleanOrder(run(splitOrderRows(), [
+    shipmentRow('S1', firstShipment, 'A', 1),
+    shipmentRow('S2', secondShipment, 'A', 1),
+    shipmentRow('S2', secondShipment, 'B', 1)
+  ]), ['S1', 'S2']);
+});
+
+test('flags two complete multi-SKU shipments as a duplicate worth one order total', () => {
+  const { results: [result], summary } = run(splitOrderRows(), [
+    shipmentRow('S1', firstShipment, 'A', 2),
+    shipmentRow('S1', firstShipment, 'B', 1),
+    shipmentRow('S2', secondShipment, 'A', 2),
+    shipmentRow('S2', secondShipment, 'B', 1)
+  ]);
+  assert.deepEqual(result.issues.map(({ code, amount }) => [code, amount]), [
+    ['OVER_SHIPPED', 8000], ['DUPLICATE_SHIPMENT', 8000]
+  ]);
+  assert.equal(result.atRisk, 8000);
+  assert.equal(summary.duplicates, 1);
+  assert.equal(summary.atRisk, 8000);
+});
+
+test('flags and values missing units when only the first shipment arrives by 48 hours', () => {
+  const orderRows = splitOrderRows({ status: 'partial' });
+  const received = [shipmentRow('S1', firstShipment, 'A', 1)];
+  const atDeadline = run(orderRows, received, { now: '2026-11-30T00:00:00Z' });
+  assert.deepEqual(atDeadline.results[0].issues, []);
+  assert.equal(atDeadline.summary.atRisk, 0);
+
+  const { results: [result], summary } = run(orderRows, received, { now: '2026-11-30T00:01:00Z' });
+  assert.deepEqual(result.shipped, [{ sku: 'A', ordered: 2, shipped: 1 }, { sku: 'B', ordered: 1, shipped: 0 }]);
+  assert.deepEqual(result.issues.map(({ code, amount, skus }) => [code, amount, skus]), [
+    ['PARTIAL_SHIPMENT', 5600, ['A', 'B']]
+  ]);
+  assert.equal(result.atRisk, 5600);
+  assert.equal(summary.partial, 1);
+  assert.equal(summary.duplicates, 0);
+  assert.equal(summary.atRisk, 5600);
+});
+
+test('fulfills repeated order SKUs with either consolidated or separate shipment lines', () => {
+  const orderRows = splitOrderRows({ lines: [['A', 1, '24.00'], ['A', 2, '48.00']] });
+  for (const quantities of [[3], [1, 2]]) {
+    const shipmentRows = quantities.map(qty => shipmentRow('S1', firstShipment, 'A', qty));
+    assertCleanOrder(run(orderRows, shipmentRows), ['S1'], [{ sku: 'A', ordered: 3, shipped: 3 }]);
+  }
+});
+
+test('matches split shipment lines across SKU and order number variations', () => {
+  for (const [number, firstNumber, secondNumber] of [
+    ['#1001', ' #1001 ', ' 1001 '],
+    ['#AbC', ' #aBc ', ' ABC ']
+  ]) {
+    assertCleanOrder(run(splitOrderRows({ number }), [
+      shipmentRow('S1', firstShipment, ' a ', 1, firstNumber),
+      shipmentRow('S2', secondShipment, ' A ', 1, secondNumber),
+      shipmentRow('S2', secondShipment, ' b ', 1, secondNumber)
+    ]), ['S1', 'S2']);
+  }
+});
+
+test('reconciles exact quantities across three shipments and flags only one surplus unit', () => {
+  const orderRows = splitOrderRows();
+  const shipmentRows = [
+    shipmentRow('S1', firstShipment, 'A', 1),
+    shipmentRow('S2', secondShipment, 'A', 1),
+    shipmentRow('S3', thirdShipment, 'B', 1)
+  ];
+  assertCleanOrder(run(orderRows, shipmentRows), ['S1', 'S2', 'S3']);
+
+  const { results: [result], summary } = run(orderRows, [
+    ...shipmentRows, shipmentRow('S3', thirdShipment, 'B', 1)
+  ]);
+  assert.deepEqual(result.shipments, ['S1', 'S2', 'S3']);
+  assert.deepEqual(result.shipped, [{ sku: 'A', ordered: 2, shipped: 2 }, { sku: 'B', ordered: 1, shipped: 2 }]);
+  assert.deepEqual(result.issues.map(({ code, amount, skus }) => [code, amount, skus]), [
+    ['OVER_SHIPPED', 3200, ['B']]
+  ]);
+  assert.equal(result.atRisk, 3200);
+  assert.equal(summary.overShipped, 1);
+  assert.equal(summary.duplicates, 0);
+  assert.equal(summary.atRisk, 3200);
+});
